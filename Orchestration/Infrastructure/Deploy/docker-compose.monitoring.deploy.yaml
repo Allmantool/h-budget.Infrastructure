@@ -469,7 +469,7 @@ services:
           memory: "128m"
 
   nginx-exporter:
-    image: nginx/nginx-prometheus-exporter:1.5.3
+    image: nginx/nginx-prometheus-exporter:1.5.4
     container_name: nginx-exporter
     labels:
       project: monitoring
