@@ -175,7 +175,7 @@ services:
         condition: service_healthy
 
   nginx-exporter:
-    image: nginx/nginx-prometheus-exporter:1.5.3
+    image: nginx/nginx-prometheus-exporter:1.5.4
     container_name: nginx-exporter
     command:
       - "--nginx.scrape-uri=http://localhost:5407/stub_status"
