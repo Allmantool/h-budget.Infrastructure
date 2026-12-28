@@ -1,451 +1,253 @@
-///////////////////////////////////////////////////////////
-// GLOBAL LOGGING
-////////////////////////////////////////////////////////////
+// vm2 runs Prometheus and node-exporter separately.
+// Alloy receives OTLP traces and logs, and tails Docker container logs.
 logging {
-  level  = "info"
-  format = "logfmt"
+	level  = "info"
+	format = "logfmt"
 }
 
-////////////////////////////////////////////////////////////
-// OTLP RECEIVER
-////////////////////////////////////////////////////////////
+// Both OTLP signals must enter the limiter before any buffering.
 otelcol.receiver.otlp "default" {
-  grpc {
-    endpoint = "0.0.0.0:4317"
-  }
+	grpc {
+		endpoint = "0.0.0.0:4317"
+	}
 
-  http {
-    endpoint = "0.0.0.0:4318"
-  }
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
 
-  output {
-    traces = [otelcol.processor.attributes.traces.input]
-    logs   = [otelcol.processor.batch.logs.input]
-  }
+	output {
+		traces = [otelcol.processor.memory_limiter.ingest.input]
+		logs   = [otelcol.processor.memory_limiter.ingest.input]
+	}
 }
 
-////////////////////////////////////////////////////////////
-// TRACE ATTRIBUTE PROCESSING
-////////////////////////////////////////////////////////////
+// Apply backpressure to OTLP before buffering traces for sampling.
+// Leave headroom for Docker log collection and in-memory buffers.
+otelcol.processor.memory_limiter "ingest" {
+	check_interval = "1s"
+	limit          = "700MiB"
+	spike_limit    = "140MiB"
+
+	output {
+		traces = [otelcol.processor.attributes.traces.input]
+		logs   = [otelcol.processor.batch.logs.input]
+	}
+}
+
+// Remove the authorization and cookie span attributes before sampling.
 otelcol.processor.attributes "traces" {
-  // Add deployment environment
-  action {
-    key    = "deployment.environment"
-    value  = "prod"
-    action = "upsert"
-  }
+	action {
+		key    = "deployment.environment"
+		value  = "prod"
+		action = "upsert"
+	}
 
-  // Add deployment platform
-  action {
-    key    = "deployment.platform"
-    value  = "docker"
-    action = "upsert"
-  }
+	action {
+		key    = "deployment.platform"
+		value  = "docker"
+		action = "upsert"
+	}
 
-  // Remove sensitive headers
-  action {
-    key    = "http.request.header.authorization"
-    action = "delete"
-  }
+	action {
+		key    = "http.request.header.authorization"
+		action = "delete"
+	}
 
-  action {
-    key    = "http.request.header.cookie"
-    action = "delete"
-  }
+	action {
+		key    = "http.request.header.cookie"
+		action = "delete"
+	}
 
-  output {
-    traces = [otelcol.processor.tail_sampling.traces.input]
-  }
+	output {
+		traces = [otelcol.processor.tail_sampling.traces.input]
+	}
 }
 
-////////////////////////////////////////////////////////////
-// TRACE TAIL SAMPLING
-////////////////////////////////////////////////////////////
+// Keep payment traffic, errors, slow traces and a 5% baseline.
 otelcol.processor.tail_sampling "traces" {
-  // Hold the API segment long enough for the normal Kafka/EventStore/projection path.
-  // Durable redelivery can exceed this window, so downstream spans also have their
-  // own service policy instead of relying only on the original API segment.
-  decision_wait = "60s"
+	// The worker policy covers redelivery beyond the main decision window.
+	decision_wait = "60s"
 
-  policy {
-    name = "accounting-payment-api"
-    type = "string_attribute"
+	policy {
+		name = "accounting-payment-api"
+		type = "string_attribute"
 
-    string_attribute {
-      key    = "http.route"
-      values = ["payment-operations/{paymentAccountId}", "/payment-operations/{paymentAccountId}"]
-    }
-  }
+		string_attribute {
+			key    = "http.route"
+			values = ["payment-operations/{paymentAccountId}", "/payment-operations/{paymentAccountId}"]
+		}
+	}
 
-  policy {
-    name = "accounting-payments-worker"
-    type = "string_attribute"
+	policy {
+		name = "accounting-payments-worker"
+		type = "string_attribute"
 
-    string_attribute {
-      key    = "service.name"
-      values = ["homebudget-accounting-payments-consumer-worker"]
-    }
-  }
+		string_attribute {
+			key    = "service.name"
+			values = ["homebudget-accounting-payments-consumer-worker"]
+		}
+	}
 
-  policy {
-    name = "errors"
-    type = "status_code"
+	policy {
+		name = "errors"
+		type = "status_code"
 
-    status_code {
-      status_codes = ["ERROR"]
-    }
-  }
+		status_code {
+			status_codes = ["ERROR"]
+		}
+	}
 
-  policy {
-    name = "slow"
-    type = "latency"
+	policy {
+		name = "slow"
+		type = "latency"
 
-    latency {
-      threshold_ms = 1500
-    }
-  }
+		latency {
+			threshold_ms = 1500
+		}
+	}
 
-  policy {
-    name = "baseline"
-    type = "probabilistic"
+	policy {
+		name = "baseline"
+		type = "probabilistic"
 
-    probabilistic {
-      sampling_percentage = 5
-    }
-  }
+		probabilistic {
+			sampling_percentage = 5
+		}
+	}
 
-  output {
-    traces = [otelcol.processor.batch.traces.input]
-  }
+	output {
+		traces = [otelcol.processor.batch.traces.input]
+	}
 }
 
-////////////////////////////////////////////////////////////
-// TRACE BATCH → TEMPO
-////////////////////////////////////////////////////////////
+// Forward sampled spans to Tempo.
 otelcol.processor.batch "traces" {
-  timeout             = "5s"
-  send_batch_size     = 100
-  send_batch_max_size = 100
+	timeout             = "5s"
+	send_batch_size     = 100
+	send_batch_max_size = 100
 
-  output {
-    traces = [otelcol.exporter.otlp.tempo.input]
-  }
+	output {
+		traces = [otelcol.exporter.otlp.tempo.input]
+	}
 }
 
 otelcol.exporter.otlp "tempo" {
-  client {
-    endpoint = "gf-tempo:4317"
+	client {
+		endpoint = "gf-tempo:4317"
 
-    tls {
-      insecure = true
-    }
-  }
+		tls {
+			insecure = true
+		}
+	}
 }
 
-////////////////////////////////////////////////////////////
-// LOG BATCH → LOKI
-////////////////////////////////////////////////////////////
+// Convert batched OTLP records to Loki entries.
 otelcol.processor.batch "logs" {
-  timeout             = "5s"
-  send_batch_size     = 100
-  send_batch_max_size = 100
+	timeout             = "5s"
+	send_batch_size     = 100
+	send_batch_max_size = 100
 
-  output {
-    logs = [otelcol.exporter.loki.otlp.input]
-  }
+	output {
+		logs = [otelcol.exporter.loki.otlp.input]
+	}
 }
 
 otelcol.exporter.loki "otlp" {
-  forward_to = [loki.process.otlp.receiver]
+	forward_to = [loki.process.otlp.receiver]
 }
 
-////////////////////////////////////////////////////////////
-// OTLP LOG PROCESSING
-////////////////////////////////////////////////////////////
+// Keep the complete JSON record, including traceid and spanid.
 loki.process "otlp" {
-  stage.json {
-    expressions = {
-      level   = "severity_text",
-      traceId = "trace_id",
-      spanId  = "span_id",
-    }
-  }
+	// Prefer OTLP resource attributes, then fall back to record attributes.
+	stage.json {
+		expressions = {
+			svc = `resources."service.name" || attributes."service.name"`,
+			ns  = `resources."service.namespace" || attributes."service.namespace"`,
+			dep = `resources."deployment.environment.name" || resources."deployment.environment" || attributes."deployment.environment.name" || attributes."deployment.environment"`,
+			sev = "severity",
+		}
+	}
 
-  // Turn extracted values into labels
-  stage.labels {
-    values = {
-      service_name      = "attributes.service.name",
-      service_namespace = "attributes.service.namespace",
-      deployment_env    = "attributes.deployment.environment",
-      severity          = "severity_text",
-      trace_id          = "traceId",
-    }
-  }
+	stage.labels {
+		values = {
+			service_name      = "svc",
+			service_namespace = "ns",
+			deployment_env    = "dep",
+			severity          = "sev",
+		}
+	}
 
-  stage.static_labels {
-    values = {
-      job    = "otlp",
-      source = "application",
-      env    = "prod",
-    }
-  }
+	stage.static_labels {
+		values = {
+			job    = "otlp",
+			source = "application",
+			env    = "prod",
+		}
+	}
 
-  forward_to = [loki.write.default.receiver]
+	forward_to = [loki.write.default.receiver]
 }
 
-////////////////////////////////////////////////////////////
-// DOCKER DISCOVERY
-////////////////////////////////////////////////////////////
+// Preserve Docker target labels used by existing queries.
 discovery.docker "linux" {
-  host = "unix:///var/run/docker.sock"
+	host = "unix:///var/run/docker.sock"
 }
 
 discovery.relabel "docker_logs" {
-  targets = discovery.docker.linux.targets
+	targets = discovery.docker.linux.targets
 
-  rule {
-    source_labels = ["__meta_docker_container_name"]
-    regex         = "/(.*)"
-    target_label  = "container_name"
-    replacement   = "$1"
-  }
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "container_name"
+		replacement   = "$1"
+	}
 
-  rule {
-    source_labels = ["__meta_docker_container_id"]
-    target_label  = "container_id"
-  }
+	rule {
+		source_labels = ["__meta_docker_container_id"]
+		target_label  = "container_id"
+	}
 
-  rule {
-    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
-    target_label  = "project"
-  }
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+		target_label  = "project"
+	}
 
-  rule {
-    source_labels = ["__meta_docker_container_label_service_name"]
-    target_label  = "service_name"
-  }
+	rule {
+		source_labels = ["__meta_docker_container_label_service_name"]
+		target_label  = "service_name"
+	}
 }
 
-////////////////////////////////////////////////////////////
-// DOCKER LOGS - SIMPLIFIED WORKING VERSION
-////////////////////////////////////////////////////////////
+// Keep this source name and the existing Alloy data volume for log positions.
 loki.source.docker "containers" {
-  host    = "unix:///var/run/docker.sock"
-  targets = discovery.relabel.docker_logs.output
+	host    = "unix:///var/run/docker.sock"
+	targets = discovery.relabel.docker_logs.output
 
-  // exclude = ["container_name=prometheus-mssql-exporter"]
-
-  forward_to = [loki.process.docker.receiver]
+	forward_to = [loki.process.docker.receiver]
 }
 
 loki.process "docker" {
-  stage.drop {
-    older_than = "24h"
-  }
+	stage.drop {
+		older_than = "24h"
+	}
 
-  // Extract Docker metadata - this automatically handles labels
-  stage.docker {}
+	// The Docker API source already supplies the log line and its timestamp.
+	stage.static_labels {
+		values = {
+			env          = "prod",
+			job          = "docker-logs",
+			orchestrator = "docker",
+			source       = "container",
+		}
+	}
 
-  // Add static labels
-  stage.static_labels {
-    values = {
-      env          = "prod",
-      job          = "docker-logs",
-      orchestrator = "docker",
-      source       = "container",
-    }
-  }
-
-  forward_to = [loki.write.default.receiver]
+	forward_to = [loki.write.default.receiver]
 }
 
-////////////////////////////////////////////////////////////
-// LOKI WRITE
-////////////////////////////////////////////////////////////
+// Both log pipelines share this writer.
 loki.write "default" {
-  endpoint {
-    url = "http://loki:3100/loki/api/v1/push"
-  }
-}
-
-////////////////////////////////////////////////////////////
-// CONTAINER METRICS (CADVISOR)
-////////////////////////////////////////////////////////////
-prometheus.exporter.cadvisor "docker" {
-  docker_only      = true
-  storage_duration = "2m"
-}
-
-prometheus.relabel "cadvisor_relabel" {
-  rule {
-    source_labels = ["__meta_docker_container_name"]
-    regex         = "^/(.+?)(?:_\\d+)?$"
-    target_label  = "container_name"
-    replacement   = "$1"
-  }
-
-  rule {
-    source_labels = ["__meta_docker_container_label_project"]
-    target_label  = "project"
-    replacement   = "$1"
-  }
-
-  rule {
-    source_labels = ["__meta_docker_container_label_service_name"]
-    target_label  = "service_name"
-    replacement   = "$1"
-  }
-
-  rule {
-    source_labels = ["__meta_docker_container_image"]
-    regex         = "docker.io/(.*):.*|(.*)"
-    target_label  = "image"
-    replacement   = "$1$2"
-  }
-
-  rule {
-    target_label = "env"
-    replacement  = "prod"
-  }
-
-  rule {
-    target_label = "orchestrator"
-    replacement  = "docker"
-  }
-
-  rule {
-    source_labels = ["__name__"]
-    regex         = "container_fs_.*"
-    action        = "drop"
-  }
-
-  rule {
-    source_labels = ["__name__"]
-    regex         = "container_cpu_usage_seconds_total|container_memory_usage_bytes|container_memory_working_set_bytes|container_network_.*|container_spec_.*"
-    action        = "keep"
-  }
-
-  forward_to = [prometheus.remote_write.default.receiver]
-}
-
-prometheus.scrape "cadvisor" {
-  targets         = prometheus.exporter.cadvisor.docker.targets
-  scrape_interval = "15s"
-  scrape_timeout  = "10s"
-
-  forward_to = [prometheus.relabel.cadvisor_relabel.receiver]
-}
-
-////////////////////////////////////////////////////////////
-// HOST METRICS
-////////////////////////////////////////////////////////////
-prometheus.exporter.unix "node" {
-  set_collectors = [
-    "cpu",
-    "filesystem",
-    "meminfo",
-    "diskstats",
-    "loadavg",
-    "netdev",
-    "stat",
-    "time",
-  ]
-
-  disable_collectors = [
-    "arp",
-    "bcache",
-    "bonding",
-    "conntrack", 
-    "edac",
-    "entropy",
-    "fibrechannel",
-    "hwmon",
-    "infiniband",
-    "ipvs",
-    "mdadm",
-    "nfs",
-    "nfsd",
-    "perf",
-    "powersupplyclass",
-    "pressure",
-    "rapl", 
-    "schedstat",
-    "sockstat",
-    "softnet",
-    "thermal_zone",
-    "udp_queues",
-    "vmstat",
-    "xfs",
-    "zfs",
-  ]
-
-  filesystem {
-    mount_points_exclude = "^/(dev|proc|sys|run|var/lib/docker/.+)($|/)"
-  }
-}
-
-prometheus.relabel "node_relabel" {
-  rule {
-    target_label = "env"
-    replacement  = "prod"
-  }
-
-  rule {
-    source_labels = ["__name__"]
-    regex         = "node_time_.*"
-    action        = "drop"
-  }
-
-  forward_to = [prometheus.remote_write.default.receiver]
-}
-
-prometheus.scrape "node" {
-  targets         = prometheus.exporter.unix.node.targets
-  scrape_interval = "30s"
-  scrape_timeout  = "10s"
-
-  forward_to = [prometheus.relabel.node_relabel.receiver]
-}
-
-////////////////////////////////////////////////////////////
-// INFRA METRICS
-////////////////////////////////////////////////////////////
-prometheus.relabel "infra_relabel" {
-  rule {
-    target_label = "env"
-    replacement  = "prod"
-  }
-
-  forward_to = [prometheus.remote_write.default.receiver]
-}
-
-prometheus.scrape "infra" {
-  targets = [
-    { "__address__" = "tempo:3200",      "job" = "tempo" },
-    { "__address__" = "loki:3100",       "job" = "loki" },
-    { "__address__" = "prometheus:9090", "job" = "prometheus" },
-    { "__address__" = "grafana:3000",    "job" = "grafana" },
-  ]
-
-  forward_to = [prometheus.relabel.infra_relabel.receiver]
-}
-
-////////////////////////////////////////////////////////////
-// ALLOY METRICS
-////////////////////////////////////////////////////////////
-prometheus.scrape "alloy" {
-  targets = [
-    { "__address__" = "127.0.0.1:12345", "job" = "alloy" },
-  ]
-
-  forward_to = [prometheus.remote_write.default.receiver]
-}
-
-////////////////////////////////////////////////////////////
-// REMOTE WRITE
-////////////////////////////////////////////////////////////
-prometheus.remote_write "default" {
-  endpoint {
-    url = "http://prometheus:9090/api/v1/write"
-  }
+	endpoint {
+		url = "http://loki:3100/loki/api/v1/push"
+	}
 }

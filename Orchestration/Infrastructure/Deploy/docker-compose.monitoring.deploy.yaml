@@ -219,8 +219,10 @@ services:
       resources:
         limits:
           cpus: "1"
-          memory: "725mb"
+          memory: "1024m"
     restart: unless-stopped
+    mem_limit: 1024m
+    memswap_limit: 1152m
 
   cadvisor:
     image: ghcr.io/google/cadvisor:latest #v0.56.2
@@ -235,14 +237,13 @@ services:
     #   - /dev/kmsg:/dev/kmsg
     environment:
       - DOCKER_API_VERSION=1.52
-    command: >
-      - '--docker_only=true'
-      - '--housekeeping_interval=1m'
-      - '--max_housekeeping_interval=1m'
-      - '--disable_metrics=hugetlb,sched,perf_event,percpu,tcp,udp,process,oom,referenced_memory,cpu_topology,cpuset,resctrl,memory_numa,cpu_load,irq,accelerators'
-      - '--event_storage_event_limit=500'
-      - '--event_storage_age_limit=30m'
-      - '--containerd=/run/containerd/containerd.sock'
+    command:
+      - "--docker_only=false"
+      - "--housekeeping_interval=30s"
+      - "--max_housekeeping_interval=1m"
+      - "--event_storage_event_limit=default=500"
+      - "--event_storage_age_limit=default=30m"
+      - "--containerd=/run/containerd/containerd.sock"
     volumes:
       - /:/rootfs:ro
       - /var/run:/var/run:ro
@@ -305,18 +306,19 @@ services:
       - "--path.rootfs=/host"
       # - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($|/)"
       # - "--collector.filesystem.fs-types-exclude=^(sysfs|procfs|autofs|cgroup|overlay|nsfs|tmpfs|devtmpfs)$"
+      - "--collector.disable-defaults"
       - "--collector.cpu"
       - "--collector.loadavg"
       - "--collector.meminfo"
       - "--collector.diskstats"
       - "--collector.netdev"
-      - "--collector.stat"
-      - "--no-collector.hwmon"
-      - "--collector.disable-defaults"
-      - "--collector.processes"
-      - "--collector.systemd"
       - "--collector.netclass"
+      - "--collector.stat"
+      - "--collector.processes"
       - "--collector.filesystem"
+      - "--collector.pressure"
+      - "--collector.vmstat"
+      - "--collector.time"
     volumes:
       # - "${DOCKER_NODE_PATHS_LOGS}:/host:ro,rslave"
       - /:/host:ro,rslave
@@ -336,8 +338,8 @@ services:
         window: 180s
       resources:
         limits:
-          cpus: "0.2"
-          memory: "128m"
+          cpus: "1"
+          memory: "256m"
 
   mongo-db-exporter:
     image: percona/mongodb_exporter:2.37
