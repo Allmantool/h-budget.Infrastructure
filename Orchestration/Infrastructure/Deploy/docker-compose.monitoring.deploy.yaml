@@ -161,7 +161,7 @@ services:
     command: -config.file=/etc/loki/config/loki.yaml
     volumes:
       - ${GF_LOKI_CONFIG}:/etc/loki/config/loki.yaml
-      # - loki-data:/tmp/
+      - loki-data:/tmp/
     deploy:
       restart_policy:
         condition: on-failure
@@ -529,3 +529,6 @@ services:
         limits:
           cpus: "1"
           memory: "128m"
+
+volumes:
+  loki-data:
